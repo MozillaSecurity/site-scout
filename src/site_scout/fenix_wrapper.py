@@ -270,8 +270,10 @@ class EmulatorPool:
         Returns:
             None
         """
-        assert serial in self._in_use
-        self._in_use.remove(serial)
+        if serial in self._in_use:
+            self._in_use.remove(serial)
+        else:
+            LOG.debug("'%s' was not in use (removed from pool?)", serial)
 
     def select(self) -> str | None:
         """Select available emulator.

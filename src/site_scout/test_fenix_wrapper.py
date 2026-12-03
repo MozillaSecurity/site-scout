@@ -196,6 +196,9 @@ def test_emulator_pool_basic(mocker, tmp_path):
     # release
     pool.release("emulator-1234")
     assert not pool._in_use
+    # release - not in use (already removed from pool)
+    pool.release("emulator-1234")
+    assert not pool._in_use
     # select - emulators not running
     pool._emulators["emulator-1234"].poll.return_value = 0
     assert pool.select() is None
