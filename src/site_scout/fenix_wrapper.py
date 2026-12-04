@@ -269,8 +269,7 @@ class EmulatorPool:
         # remove emulators that are not running from the pool
         self._trim_emulators()
         # launch emulator if needed
-        available = len(self._emulators) - len(self._in_use)
-        assert available >= 0
+        available = len(set(self._emulators) - self._in_use)
         LOG.debug(
             "emulators: running %d, available %d, limit %d",
             len(self._emulators),
@@ -279,7 +278,11 @@ class EmulatorPool:
         )
         if available == 0 and len(self._emulators) < self._size_limit:
             try:
-                emu = self._launch_emulator()
+                port = AndroidEmulator.search_free_ports()
+                if f"emulator-{port}" in self._in_use:
+                    LOG.debug("skipping launch, 'emulator-%d' requires cleanup", port)
+                    return
+                emu = self._launch_emulator(port)
             except AndroidEmulatorError as exc:
                 LOG.warning("Failed to launch emulator: %s", exc)
                 self._launch_failures += 1
@@ -305,10 +308,8 @@ class EmulatorPool:
         Returns:
             None
         """
-        if serial in self._in_use:
-            self._in_use.remove(serial)
-        else:
-            LOG.debug("'%s' was not in use (removed from pool?)", serial)
+        assert serial in self._in_use
+        self._in_use.remove(serial)
 
     def select(self) -> str | None:
         """Select available emulator.
@@ -362,10 +363,9 @@ class EmulatorPool:
                 LOG.warning("Cannot connect to emulator '%s': %s", serial, exc)
                 self._shutdown_emulator(emu)
 
-    def _launch_emulator(self) -> AndroidEmulator:
-        port = AndroidEmulator.search_free_ports()
-        avd_name = f"x86.{port:d}"
+    def _launch_emulator(self, port: int) -> AndroidEmulator:
         LOG.debug("launching 'emulator-%d'...", port)
+        avd_name = f"x86.{port:d}"
         AndroidEmulator.create_avd(avd_name)
         try:
             emu = AndroidEmulator(
@@ -442,7 +442,6 @@ class EmulatorPool:
             # deal with emulators that have failed unexpectedly
             if serial in self._in_use:
                 LOG.warning("Emulator '%s' not running and in use!", serial)
-                self._in_use.remove(serial)
             self._shutdown_emulator(emu)
 
 

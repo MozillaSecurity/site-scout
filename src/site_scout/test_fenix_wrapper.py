@@ -127,19 +127,18 @@ def test_fenix_wrapper_launch_failures(mocker, tmp_path):
 def test_emulator_pool_launch_and_prep_emulator(mocker, tmp_path):
     """test EmulatorPool launch and prepare emulator"""
     emu_cls = mocker.patch("site_scout.fenix_wrapper.AndroidEmulator", autospec=True)
-    emu_cls.search_free_ports.return_value = 1234
     session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
     pool = EmulatorPool(1)
     # handle a launch failure
     emu_cls.side_effect = RuntimeError("testing-failed-launch")
     with raises(RuntimeError, match="testing-failed-launch"):
-        pool._launch_emulator()
+        pool._launch_emulator(1234)
     assert emu_cls.create_avd.call_count == 1
     assert emu_cls.remove_avd.call_count == 1
     # handle process shutdown
     session_cls.connect.side_effect = ADBSessionError("boot failed")
     emu_cls.reset_mock(side_effect=True)
-    emu = pool._launch_emulator()
+    emu = pool._launch_emulator(1234)
     assert emu_cls.create_avd.call_count == 1
     assert emu_cls.remove_avd.call_count == 0
     assert not pool._prepare_emulator(emu, tmp_path / "fake.apk")
@@ -165,6 +164,10 @@ def test_emulator_pool_basic(mocker, tmp_path):
     pool = EmulatorPool(1)
     assert pool._size_limit == 1
     assert not pool._in_use
+    mocker.patch(
+        "site_scout.fenix_wrapper.AndroidEmulator.search_free_ports",
+        return_value=1234,
+    )
     # launch failure
     mocker.patch.object(
         EmulatorPool, "_launch_emulator", side_effect=AndroidEmulatorError()
@@ -198,8 +201,9 @@ def test_emulator_pool_basic(mocker, tmp_path):
     # release
     pool.release("emulator-1234")
     assert not pool._in_use
-    # release - not in use (already removed from pool)
-    pool.release("emulator-1234")
+    # release - not in use (assert)
+    with raises(AssertionError):
+        pool.release("emulator-1234")
     assert not pool._in_use
     # select - emulators not running
     pool._emulators["emulator-1234"].poll.return_value = 0
@@ -266,7 +270,7 @@ def test_emulator_pool_trim_emulators(mocker):
     pool._emulators["test-1234"] = emu
     pool._trim_emulators()
     assert pool._emulators
-    # emulator not running
+    # emulator not running (still in use by owner)
     emu = mocker.Mock(spec_set=AndroidEmulator)
     emu.poll.return_value = 0
     pool._emulators["test-1234"] = emu
@@ -274,8 +278,45 @@ def test_emulator_pool_trim_emulators(mocker):
     pool._trim_emulators()
     assert not pool._emulators
     assert emu.cleanup.call_count == 1
-    assert not pool._in_use
+    # only release() should remove from in-use
+    assert pool._in_use == {"test-1234"}
+    assert not pool.is_running("test-1234")
     assert session_cls.call_count == 0
+    pool.release("test-1234")
+    assert not pool._in_use
+
+
+def test_emulator_pool_launch_skipped_serial_in_use(mocker, tmp_path):
+    """test EmulatorPool.manage_emulators() skips launch if serial is in use"""
+    mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    mocker.patch(
+        "site_scout.fenix_wrapper.AndroidEmulator.search_free_ports",
+        return_value=5556,
+    )
+    launch = mocker.patch.object(EmulatorPool, "_launch_emulator")
+    prepare = mocker.patch.object(EmulatorPool, "_prepare_emulator", return_value=True)
+    pool = EmulatorPool(2)
+    # running emulator in use and a stale in use serial (removed from the pool)
+    emu = mocker.Mock(spec_set=AndroidEmulator)
+    emu.poll.return_value = None
+    pool._emulators["emulator-5554"] = emu
+    pool._in_use.update(("emulator-5554", "emulator-5556"))
+    pool.manage_emulators(tmp_path / "target.apk")
+    # no emulator is available but the stale serial must not be launched onto
+    assert launch.call_count == 0
+    assert prepare.call_count == 0
+    assert pool._launch_failures == 0
+    assert pool._in_use == {"emulator-5554", "emulator-5556"}
+    # owner releases the stale serial, launch is allowed again
+    pool.release("emulator-5556")
+    new_emu = mocker.Mock(spec_set=AndroidEmulator)
+    new_emu.port = 5556
+    new_emu.poll.return_value = None
+    launch.return_value = new_emu
+    pool.manage_emulators(tmp_path / "target.apk")
+    assert launch.call_count == 1
+    assert launch.call_args.args == (5556,)
+    assert pool.is_running("emulator-5556")
 
 
 def test_emulator_pool_shutdown_emulator(mocker):
@@ -358,3 +399,63 @@ def test_fenix_wrapper_device_lost_after_alert(mocker, tmp_path):
         browser.close()
         assert proc.close.call_count == 0
         assert proc.reason == Reason.ALERT
+
+
+def test_fenix_wrapper_device_lost_integration(mocker, tmp_path):
+    """test FenixWrapper with a lost emulator using the real EmulatorPool"""
+    session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    session = session_cls.connect.return_value
+    proc_cls = mocker.patch("site_scout.fenix_wrapper.ADBProcess", autospec=True)
+    emu_cls = mocker.patch("site_scout.fenix_wrapper.AndroidEmulator", autospec=True)
+    emu_cls.search_free_ports.return_value = 5554
+    # emulator instances (the first one crashes, the second one is launched later)
+    emu_1 = mocker.Mock(spec_set=AndroidEmulator)
+    emu_1.port = 5554
+    emu_1.poll.return_value = None
+    emu_2 = mocker.Mock(spec_set=AndroidEmulator)
+    emu_2.port = 5554
+    emu_2.poll.return_value = None
+    emu_cls.side_effect = [emu_1, emu_2]
+    args = BrowserArgs(tmp_path / "target.apk", 10, 10)
+    env_mgr = FenixEnvironmentManager(1, args)
+    # select a device and launch a browser on it
+    browser = FenixWrapper(args, tmp_path, env_mgr)
+    assert browser.launch(URL("a.com"), False, None, False)
+    proc = proc_cls.return_value
+    proc.reason = None
+    assert env_mgr._pool.is_running("emulator-5554")
+    # device running
+    proc.is_healthy.return_value = True
+    assert browser.is_healthy()
+    assert proc.is_healthy.call_count == 1
+    # emulator crashes, next select trims it from the pool
+    emu_1.poll.return_value = -6
+    other = FenixWrapper(args, tmp_path, env_mgr)
+    assert other.launch(URL("b.com"), False, None, False) is False
+    assert "emulator-5554" not in env_mgr._pool._emulators
+    assert emu_1.cleanup.call_count == 1
+    # the serial is still owned by the first wrapper
+    assert "emulator-5554" in env_mgr._pool._in_use
+    # the lost device is detected without talking to ADB
+    assert not browser.is_healthy()
+    assert proc.is_healthy.call_count == 1
+    assert browser.is_idle(idle_limit=10)
+    assert proc.cpu_usage.call_count == 0
+    browser.close()
+    assert proc.close.call_count == 0
+    assert browser.state() == BrowserState.CLOSED
+    # cleanup releases the device and frees the serial without talking to ADB
+    browser.cleanup()
+    assert proc.cleanup.call_count == 1
+    assert session.reverse_remove.call_count == 0
+    assert "emulator-5554" not in env_mgr._pool._in_use
+    # second cleanup does nothing
+    browser.cleanup()
+    assert proc.cleanup.call_count == 1
+    # the serial can now be used by a new emulator
+    new = FenixWrapper(args, tmp_path, env_mgr)
+    assert new.launch(URL("c.com"), False, None, False)
+    assert env_mgr._pool.is_running("emulator-5554")
+    assert emu_cls.call_count == 2
+    new.cleanup()
+    env_mgr.cleanup()
