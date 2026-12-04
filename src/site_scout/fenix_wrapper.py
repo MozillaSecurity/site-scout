@@ -51,17 +51,38 @@ class FenixWrapper(BrowserWrapper):
         # TODO: generate prefs if needed
         self._device: str | None = None
 
+    def _device_lost(self) -> bool:
+        """Check if the device is no longer running (e.g. emulator crashed).
+
+        Args:
+            None
+
+        Returns:
+            True if the device is no longer running otherwise False.
+        """
+        return self._device is not None and not self._env_mgr.is_device_running(
+            self._device
+        )
+
     def cleanup(self) -> None:
+        self.close()
+        device_lost = self._device_lost()
         if self._proc is not None:
             self._proc.cleanup()
-        if self._session is not None:
+        if self._session is not None and not device_lost:
             self._session.reverse_remove()
         if self._device is not None:
             self._env_mgr.release_device(self._device)
 
     def close(self) -> None:
-        if self._proc is not None:
+        if self._proc is None:
+            return
+        if not self._device_lost():
             self._proc.close()
+        elif self._proc.reason is None:
+            # avoid using ADB to communicate with a device that is gone
+            LOG.warning("Device '%s' is no longer running", self._device)
+            self._proc.reason = Reason.CLOSED
 
     def create_explorer(
         self, url: URL, load_wait: int, mode: ExplorerMode, pause: int = 0
@@ -82,11 +103,11 @@ class FenixWrapper(BrowserWrapper):
 
     def is_healthy(self) -> bool:
         assert self._proc is not None
-        return self._proc.is_healthy()
+        return not self._device_lost() and self._proc.is_healthy()
 
     def is_idle(self, idle_limit: int) -> bool:
         assert self._proc is not None
-        if self._proc.is_healthy():
+        if self.is_healthy():
             # check that no processes are over the limit
             return not any(pct > idle_limit for _, pct in self._proc.cpu_usage())
         # not running
@@ -294,6 +315,17 @@ class EmulatorPool:
         LOG.debug("no running emulator available")
         return None
 
+    def is_running(self, serial: str) -> bool:
+        """Check if an emulator is in the pool and running.
+
+        Args:
+            serial: Emulator to check.
+
+        Returns:
+            True if the emulator is in the pool and running otherwise False.
+        """
+        return serial in self._emulators and self._emulators[serial].poll() is None
+
     def shutdown(self, serial: str) -> None:
         """Shutdown an emulator.
 
@@ -431,6 +463,17 @@ class FenixEnvironmentManager(EnvironmentManager):
             None
         """
         self._pool.release(serial)
+
+    def is_device_running(self, serial: str) -> bool:
+        """Check if device is running.
+
+        Args:
+            serial: Device to check.
+
+        Returns:
+            True if the device is running otherwise False.
+        """
+        return self._pool.is_running(serial)
 
     def shutdown_device(self, serial: str) -> None:
         """Shutdown device.

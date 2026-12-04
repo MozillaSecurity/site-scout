@@ -189,6 +189,8 @@ def test_emulator_pool_basic(mocker, tmp_path):
     pool.manage_emulators(tmp_path / "target.apk")
     assert pool._emulators
     assert "emulator-1234" in pool._emulators
+    assert pool.is_running("emulator-1234")
+    assert not pool.is_running("emulator-5555")
     # select
     device = pool.select()
     assert device == "emulator-1234"
@@ -201,6 +203,7 @@ def test_emulator_pool_basic(mocker, tmp_path):
     assert not pool._in_use
     # select - emulators not running
     pool._emulators["emulator-1234"].poll.return_value = 0
+    assert not pool.is_running("emulator-1234")
     assert pool.select() is None
     assert not pool._in_use
     # shutdown
@@ -299,11 +302,35 @@ def test_fenix_environment_manager_basic(mocker, tmp_path):
     """test FenixEnvironmentManager basic"""
     pool_cls = mocker.patch("site_scout.fenix_wrapper.EmulatorPool", autospec=True)
     pool_cls.return_value.select.return_value = "test-1234"
+    pool_cls.return_value.is_running.return_value = True
     env_mgr = FenixEnvironmentManager(1, BrowserArgs(tmp_path / "a.apk", 1, 1))
     assert env_mgr.select_device(tmp_path / "foo.apk") == "test-1234"
+    assert env_mgr.is_device_running("test-1234")
+    assert pool_cls.return_value.is_running.call_count == 1
     env_mgr.release_device("test-1234")
     assert pool_cls.return_value.release.call_count == 1
     env_mgr.shutdown_device("test-1234")
     assert pool_cls.return_value.shutdown.call_count == 1
     env_mgr.cleanup()
     assert pool_cls.return_value.cleanup.call_count == 1
+
+
+def test_fenix_wrapper_device_lost_after_alert(mocker, tmp_path):
+    """test FenixWrapper.state() keeps a result when the device is then lost"""
+    mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    proc_cls = mocker.patch("site_scout.fenix_wrapper.ADBProcess", autospec=True)
+    proc = proc_cls.return_value
+    env_mgr = mocker.Mock(spec_set=FenixEnvironmentManager)
+    env_mgr.select_device.return_value = "emulator-1234"
+    env_mgr.is_device_running.return_value = True
+    with FenixWrapper(
+        BrowserArgs(tmp_path / "target.apk", 10, 10), tmp_path, env_mgr
+    ) as browser:
+        assert browser.launch(URL("a.com"), False, None, False)
+        proc.reason = Reason.ALERT
+        env_mgr.is_device_running.return_value = False
+        assert not browser.is_healthy()
+        assert browser.state() == BrowserState.RESULT
+        browser.close()
+        assert proc.close.call_count == 0
+        assert proc.reason == Reason.ALERT
