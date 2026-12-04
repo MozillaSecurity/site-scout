@@ -81,4 +81,8 @@ select = [
     "W",
 ]
 
+[tool.semantic_release]
+tag_format = "{version}"
+build_command = "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SITE_SCOUT=$NEW_VERSION pipx run build -v"
+
 [tool.setuptools_scm]
