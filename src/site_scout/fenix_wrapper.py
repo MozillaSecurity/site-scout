@@ -65,14 +65,28 @@ class FenixWrapper(BrowserWrapper):
         )
 
     def cleanup(self) -> None:
+        """Release all resources. Safe to call more than once.
+
+        Args:
+            None
+
+        Returns:
+            None
+        """
         self.close()
         device_lost = self._device_lost()
-        if self._proc is not None:
-            self._proc.cleanup()
-        if self._session is not None and not device_lost:
-            self._session.reverse_remove()
-        if self._device is not None:
-            self._env_mgr.release_device(self._device)
+        # clear references first so repeat calls do nothing
+        proc, self._proc = self._proc, None
+        session, self._session = self._session, None
+        device, self._device = self._device, None
+        try:
+            if proc is not None:
+                proc.cleanup()
+            if session is not None and not device_lost:
+                session.reverse_remove()
+        finally:
+            if device is not None:
+                self._env_mgr.release_device(device)
 
     def close(self) -> None:
         if self._proc is None:

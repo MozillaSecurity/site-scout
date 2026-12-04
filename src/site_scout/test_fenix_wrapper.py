@@ -315,6 +315,30 @@ def test_fenix_environment_manager_basic(mocker, tmp_path):
     assert pool_cls.return_value.cleanup.call_count == 1
 
 
+def test_fenix_wrapper_cleanup_twice(mocker, tmp_path):
+    """test FenixWrapper.cleanup() can be called more than once"""
+    session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    proc_cls = mocker.patch("site_scout.fenix_wrapper.ADBProcess", autospec=True)
+    env_mgr = mocker.Mock(spec_set=FenixEnvironmentManager)
+    env_mgr.select_device.return_value = "emulator-1234"
+    env_mgr.is_device_running.return_value = True
+    browser = FenixWrapper(
+        BrowserArgs(tmp_path / "target.apk", 10, 10), tmp_path, env_mgr
+    )
+    assert browser.launch(URL("a.com"), False, None, False)
+    browser.cleanup()
+    browser.cleanup()
+    assert proc_cls.return_value.cleanup.call_count == 1
+    assert session_cls.connect.return_value.reverse_remove.call_count == 1
+    assert env_mgr.release_device.call_count == 1
+    env_mgr.release_device.assert_called_with("emulator-1234")
+    # cleanup() closes the browser once, close() afterwards does nothing
+    assert proc_cls.return_value.close.call_count == 1
+    browser.close()
+    assert proc_cls.return_value.close.call_count == 1
+    assert proc_cls.return_value.cleanup.call_count == 1
+
+
 def test_fenix_wrapper_device_lost_after_alert(mocker, tmp_path):
     """test FenixWrapper.state() keeps a result when the device is then lost"""
     mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
