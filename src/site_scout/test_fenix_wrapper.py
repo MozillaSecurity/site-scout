@@ -270,6 +270,7 @@ def test_emulator_pool_trim_emulators(mocker):
     pool._in_use.add("test-1234")
     pool._trim_emulators()
     assert not pool._emulators
+    assert emu.cleanup.call_count == 1
     assert not pool._in_use
     assert session_cls.call_count == 0
 

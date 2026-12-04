@@ -392,10 +392,12 @@ class EmulatorPool:
                 not_running.append(serial)
         # remove emulators that are not running from the pool
         for serial in not_running:
+            emu = self._emulators.pop(serial)
+            # deal with emulators that have failed unexpectedly
             if serial in self._in_use:
                 LOG.warning("Emulator '%s' not running and in use!", serial)
                 self._in_use.remove(serial)
-            self._emulators.pop(serial)
+            self._shutdown_emulator(emu)
 
 
 class FenixEnvironmentManager(EnvironmentManager):
