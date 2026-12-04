@@ -31,6 +31,11 @@ if TYPE_CHECKING:
 LOG = getLogger(__name__)
 
 
+def _serial(emu: AndroidEmulator) -> str:
+    """Return the ADB serial of an emulator."""
+    return f"emulator-{emu.port}"
+
+
 class FenixWrapper(BrowserWrapper):
     """FenixWrapper is used to add support for Firefox for Android."""
 
@@ -49,19 +54,56 @@ class FenixWrapper(BrowserWrapper):
         self._proc: ADBProcess | None = None
         self._session: ADBSession | None = None
         # TODO: generate prefs if needed
-        self._device: str | None = None
+        self._device: AndroidEmulator | None = None
+
+    def _device_lost(self) -> bool:
+        """Check if the device is no longer running (e.g. emulator crashed).
+
+        Args:
+            None
+
+        Returns:
+            True if the device is no longer running otherwise False.
+        """
+        return self._device is not None and not self._env_mgr.is_device_running(
+            self._device
+        )
 
     def cleanup(self) -> None:
-        if self._proc is not None:
-            self._proc.cleanup()
-        if self._session is not None:
-            self._session.reverse_remove()
-        if self._device is not None:
-            self._env_mgr.release_device(self._device)
+        """Release all resources. Safe to call more than once.
+
+        Args:
+            None
+
+        Returns:
+            None
+        """
+        device_lost = self._device_lost()
+        proc, session, device = self._proc, self._session, self._device
+        try:
+            self.close()
+            if proc is not None:
+                proc.cleanup()
+            if session is not None and not device_lost:
+                session.reverse_remove()
+        finally:
+            # clear references so repeat calls do nothing
+            self._proc = None
+            self._session = None
+            self._device = None
+            if device is not None:
+                self._env_mgr.release_device(device)
 
     def close(self) -> None:
-        if self._proc is not None:
+        if self._proc is None:
+            return
+        if not self._device_lost():
             self._proc.close()
+        elif self._proc.reason is None:
+            # avoid using ADB to communicate with a device that is gone
+            assert self._device is not None
+            LOG.warning("Device '%s' is no longer running", _serial(self._device))
+            self._proc.reason = Reason.CLOSED
 
     def create_explorer(
         self, url: URL, load_wait: int, mode: ExplorerMode, pause: int = 0
@@ -82,11 +124,11 @@ class FenixWrapper(BrowserWrapper):
 
     def is_healthy(self) -> bool:
         assert self._proc is not None
-        return self._proc.is_healthy()
+        return not self._device_lost() and self._proc.is_healthy()
 
     def is_idle(self, idle_limit: int) -> bool:
         assert self._proc is not None
-        if self._proc.is_healthy():
+        if self.is_healthy():
             # check that no processes are over the limit
             return not any(pct > idle_limit for _, pct in self._proc.cpu_usage())
         # not running
@@ -103,28 +145,19 @@ class FenixWrapper(BrowserWrapper):
         assert self._proc is None
         assert self._session is None
         # select a device
-        self._device = self._env_mgr.select_device(self.args.binary)
-        if self._device is None:
+        device = self._env_mgr.select_device(self.args.binary)
+        if device is None:
             LOG.error("Failed to select target device!")
             return False
-        # connect to the device
+        self._device = device
+        serial = _serial(device)
         try:
-            session = ADBSession.connect(self._device, as_root=True, boot_timeout=10)
-        except ADBSessionError as exc:
-            LOG.error("FenixWrapper failed to connect to device: %s", exc)
-            self._env_mgr.shutdown_device(self._device)
-            return False
-        LOG.debug("connected to '%s'", self._device)
-        self._session = session
-        self._session.symbols[self._package] = self.args.binary.parent / "symbols"
-        try:
+            # connect to the device
+            self._session = ADBSession.connect(serial, as_root=True, boot_timeout=10)
+            LOG.debug("connected to '%s'", serial)
+            self._session.symbols[self._package] = self.args.binary.parent / "symbols"
             self._proc = ADBProcess(self._package, self._session)
-        except ADBSessionError as exc:
-            LOG.error("FenixWrapper launch failed: %s", exc)
-            self._env_mgr.shutdown_device(self._device)
-            return False
-        # launch the browser on the device
-        try:
+            # launch the browser on the device
             self._proc.launch(
                 str(url),
                 env_mod={
@@ -136,11 +169,11 @@ class FenixWrapper(BrowserWrapper):
                 launch_timeout=self.args.launch_timeout,
                 prefs_js=self.args.prefs_file,
             )
-        except ADBLaunchError as exc:
-            LOG.error("ADBLaunchError: %s", exc)
+        except ADBSessionError as exc:
+            LOG.error("FenixWrapper launch failed: %s", exc)
             self.close()
-            self._env_mgr.shutdown_device(self._device)
-            if raise_on_failure:
+            self._env_mgr.shutdown_device(device)
+            if raise_on_failure and isinstance(exc, ADBLaunchError):
                 raise
             return False
         return True
@@ -166,13 +199,13 @@ class FenixWrapper(BrowserWrapper):
         return self._proc.wait(timeout=timeout)
 
 
-class EmulatorPool:
+class FenixEnvironmentManager(EnvironmentManager):
     """Create and manage a collection of Android emulators.
 
     Attributes:
         _display_mode: Display mode of emulators.
-        _emulators: Emulator objects.
-        _in_use: Corresponding serials of emulators currently in use.
+        _emulators: Running emulators managed by the pool.
+        _in_use: Emulators currently leased to a browser.
         _launch_failures: Current consecutive launch failure count.
         _size_limit: Maximum number of emulators allowed.
     """
@@ -180,7 +213,7 @@ class EmulatorPool:
     # consecutive launch failure limit
     LAUNCH_FAILURE_LIMIT = 3
 
-    __slot__ = (
+    __slots__ = (
         "_display_mode",
         "_emulators",
         "_in_use",
@@ -188,17 +221,19 @@ class EmulatorPool:
         "_size_limit",
     )
 
-    def __init__(self, size_limit: int, display_mode: str = "default") -> None:
+    def __init__(self, instance_limit: int, browser_args: BrowserArgs) -> None:
+        super().__init__()
+        display_mode = browser_args.display_mode or "default"
         assert display_mode in {"default", "headless", "xvfb"}
-        assert size_limit > 0
+        assert instance_limit > 0
         self._display_mode = display_mode
-        self._emulators: dict[str, AndroidEmulator] = {}
-        self._in_use: set[str] = set()
+        self._emulators: list[AndroidEmulator] = []
+        self._in_use: set[AndroidEmulator] = set()
         self._launch_failures = 0
-        self._size_limit = size_limit
+        self._size_limit = instance_limit
 
     def cleanup(self) -> None:
-        """Terminate all running emulators.
+        """Terminate all emulators.
 
         Args:
             None
@@ -206,115 +241,101 @@ class EmulatorPool:
         Returns:
             None
         """
-        for emu in self._emulators.values():
-            if emu.poll() is None:
-                emu.terminate()
+        emulators, self._emulators = self._emulators, []
+        for emu in emulators:
+            self._terminate(emu)
         deadline = perf_counter() + 60
-        for emu in self._emulators.values():
-            max_delay = max(deadline - perf_counter(), 1)
-            try:
-                emu.wait(timeout=max_delay)
-            except TimeoutExpired:
-                LOG.warning("Failed to terminate emulator")
-                emu.emu.kill()
-                continue
-            emu.cleanup()
+        for emu in emulators:
+            self._reap_quietly(emu, timeout=max(deadline - perf_counter(), 1))
 
-    def manage_emulators(self, apk: Path) -> None:
-        """Manage the emulator pool.
+    def is_device_running(self, emu: AndroidEmulator) -> bool:
+        """Check if an emulator is in the pool and running.
+
+        Args:
+            emu: Emulator to check.
+
+        Returns:
+            True if the emulator is in the pool and running otherwise False.
+        """
+        return emu in self._emulators and emu.poll() is None
+
+    def release_device(self, emu: AndroidEmulator) -> None:
+        """Mark an emulator as not in use.
+
+        Args:
+            emu: Emulator to mark as not in use.
+
+        Returns:
+            None
+        """
+        assert emu in self._in_use
+        self._in_use.remove(emu)
+
+    def select_device(self, apk: Path) -> AndroidEmulator | None:
+        """Select an available emulator, launching one if needed.
 
         Args:
             apk: Browser APK file.
 
         Returns:
-            None
+            Emulator if one is available otherwise None.
         """
-        # check emulators are in a good state
-        self._check_emulators()
-        # remove emulators that are not running from the pool
-        self._trim_emulators()
-        # launch emulator if needed
-        available = len(self._emulators) - len(self._in_use)
-        assert available >= 0
-        LOG.debug(
-            "emulators: running %d, available %d, limit %d",
-            len(self._emulators),
-            available,
-            self._size_limit,
+        self._remove_unusable()
+        # an idle emulator is running and not leased to a browser
+        emu: AndroidEmulator | None = next(
+            (e for e in self._emulators if e not in self._in_use and e.poll() is None),
+            None,
         )
-        if available == 0 and len(self._emulators) < self._size_limit:
-            try:
-                emu = self._launch_emulator()
-            except AndroidEmulatorError as exc:
-                LOG.warning("Failed to launch emulator: %s", exc)
-                self._launch_failures += 1
-                if self._launch_failures >= self.LAUNCH_FAILURE_LIMIT:
-                    raise
-                return
-            self._launch_failures = 0
-            serial = f"emulator-{emu.port}"
-            if not self._prepare_emulator(emu, apk):
-                self._shutdown_emulator(emu)
-                LOG.warning("Failed to prepare device '%s'", serial)
-                return
-            assert serial not in self._emulators
-            self._emulators[serial] = emu
-            assert len(self._emulators) <= self._size_limit
+        if emu is None and len(self._emulators) < self._size_limit:
+            emu = self._add_emulator(apk)
+        if emu is None:
+            LOG.debug("no running emulator available")
+            return None
+        self._in_use.add(emu)
+        return emu
 
-    def release(self, serial: str) -> None:
-        """Mark an emulator as not in use.
-
-        Args:
-            serial: Emulator to mark as not in use.
-
-        Returns:
-            None
-        """
-        if serial in self._in_use:
-            self._in_use.remove(serial)
-        else:
-            LOG.debug("'%s' was not in use (removed from pool?)", serial)
-
-    def select(self) -> str | None:
-        """Select available emulator.
-
-        Args:
-            None.
-
-        Returns:
-            None
-        """
-        available = set(self._emulators) - self._in_use
-        while available:
-            selected = available.pop()
-            # check if emulator is running
-            if self._emulators[selected].poll() is None:
-                self._in_use.add(selected)
-                return selected
-        LOG.debug("no running emulator available")
-        return None
-
-    def shutdown(self, serial: str) -> None:
+    def shutdown_device(self, emu: AndroidEmulator) -> None:
         """Shutdown an emulator.
 
         Args:
-            serial: Emulator to shutdown.
+            emu: Emulator to shutdown.
 
         Returns:
             None
         """
-        self._shutdown_emulator(self._emulators[serial])
+        self._shutdown(emu)
 
-    def _check_emulators(self) -> None:
-        for serial, emu in self._emulators.items():
-            if emu.poll() is not None:
-                # emulator is not running
-                continue
-            try:
-                ADBSession.connect(serial, as_root=False, boot_timeout=10)
-            except ADBSessionError as exc:
-                LOG.warning("Cannot connect to emulator '%s': %s", serial, exc)
-                self._shutdown_emulator(emu)
+    def _add_emulator(self, apk: Path) -> AndroidEmulator | None:
+        """Launch and prepare a new emulator and add it to the pool.
+
+        Args:
+            apk: Browser APK file.
+
+        Returns:
+            The new emulator if it was added to the pool otherwise None.
+        """
+        try:
+            emu = self._launch_emulator()
+        except AndroidEmulatorError as exc:
+            LOG.warning("Failed to launch emulator: %s", exc)
+            self._launch_failures += 1
+            if self._launch_failures >= self.LAUNCH_FAILURE_LIMIT:
+                raise
+            return None
+        self._launch_failures = 0
+        try:
+            prepared = self._prepare_emulator(emu, apk)
+        except BaseException:
+            # do not orphan the emulator, its AVD and Xvfb
+            self._shutdown(emu)
+            raise
+        if not prepared:
+            self._shutdown(emu)
+            LOG.warning("Failed to prepare device '%s'", _serial(emu))
+            return None
+        self._emulators.append(emu)
+        assert len(self._emulators) <= self._size_limit
+        return emu
 
     def _launch_emulator(self) -> AndroidEmulator:
         port = AndroidEmulator.search_free_ports()
@@ -336,7 +357,7 @@ class EmulatorPool:
         return emu
 
     def _prepare_emulator(self, emu: AndroidEmulator, apk: Path) -> bool:
-        serial = f"emulator-{emu.port}"
+        serial = _serial(emu)
         LOG.debug("preparing '%s'...", serial)
         try:
             session = ADBSession.connect(serial, as_root=True, boot_timeout=10)
@@ -367,14 +388,45 @@ class EmulatorPool:
             return False
         return True
 
+    def _remove_unusable(self) -> None:
+        """Shutdown and remove emulators that have exited or are unresponsive.
+
+        Emulators in use are shutdown and removed from the pool but remain in
+        the in use set until their owner releases them.
+
+        Args:
+            None
+
+        Returns:
+            None
+        """
+        for emu in list(self._emulators):
+            if emu.poll() is not None:
+                if emu in self._in_use:
+                    LOG.warning("Emulator '%s' not running and in use!", _serial(emu))
+                self._shutdown(emu)
+                continue
+            try:
+                ADBSession.connect(_serial(emu), as_root=False, boot_timeout=10)
+            except ADBSessionError as exc:
+                LOG.warning("Cannot connect to emulator '%s': %s", _serial(emu), exc)
+                self._shutdown(emu)
+
     @staticmethod
-    def _shutdown_emulator(emu: AndroidEmulator) -> None:
-        if emu.poll() is None:
-            emu.terminate()
+    def _reap(emu: AndroidEmulator, timeout: float = 30) -> None:
+        """Wait for a terminated emulator to exit, killing it if needed.
+
+        Args:
+            emu: Emulator to wait for.
+            timeout: Seconds to wait for the emulator to exit after terminate.
+
+        Returns:
+            None
+        """
         try:
-            emu.wait(timeout=30)
+            emu.wait(timeout=timeout)
         except TimeoutExpired:
-            emu.emu.kill()
+            emu.kill()
             try:
                 emu.wait(timeout=30)
             except TimeoutExpired:
@@ -382,64 +434,37 @@ class EmulatorPool:
         finally:
             emu.cleanup()
 
-    def _trim_emulators(self) -> None:
-        # scan pool for emulators that are not running
-        not_running: list[str] = []
-        for serial, emu in self._emulators.items():
-            exit_code = emu.poll()
-            if exit_code is not None:
-                LOG.debug("removing pool entry: '%s' (%d)", serial, exit_code)
-                not_running.append(serial)
-        # remove emulators that are not running from the pool
-        for serial in not_running:
-            if serial in self._in_use:
-                LOG.warning("Emulator '%s' not running and in use!", serial)
-                self._in_use.remove(serial)
-            self._emulators.pop(serial)
-
-
-class FenixEnvironmentManager(EnvironmentManager):
-    """FenixEnvironmentManager is used to add support for Firefox for Android."""
-
-    def __init__(self, instance_limit: int, browser_args: BrowserArgs) -> None:
-        super().__init__()
-        self._pool = EmulatorPool(
-            instance_limit, display_mode=browser_args.display_mode or "default"
-        )
-
-    def select_device(self, apk: Path) -> str | None:
-        """Select available device.
+    @classmethod
+    def _reap_quietly(cls, emu: AndroidEmulator, timeout: float) -> None:
+        """Reap an emulator and log failures so remaining emulators are not skipped.
 
         Args:
-            apk: Browser APK file.
-
-        Returns:
-            Device serial if a device is available otherwise None.
-        """
-        self._pool.manage_emulators(apk)
-        return self._pool.select()
-
-    def release_device(self, serial: str) -> None:
-        """Release device.
-
-        Args:
-            serial: Device to mark as available.
+            emu: Emulator to wait for.
+            timeout: Seconds to wait for the emulator to exit after terminate.
 
         Returns:
             None
         """
-        self._pool.release(serial)
+        try:
+            cls._reap(emu, timeout=timeout)
+        except Exception:  # pylint: disable=broad-except
+            LOG.exception("Failed to cleanup '%s'", _serial(emu))
 
-    def shutdown_device(self, serial: str) -> None:
-        """Shutdown device.
+    @staticmethod
+    def _terminate(emu: AndroidEmulator) -> None:
+        if emu.poll() is None:
+            emu.terminate()
+
+    def _shutdown(self, emu: AndroidEmulator) -> None:
+        """Remove an emulator from the pool and shut it down.
 
         Args:
-            serial: Device to shutdown.
+            emu: Emulator to shutdown.
 
         Returns:
             None
         """
-        self._pool.shutdown(serial)
-
-    def cleanup(self) -> None:
-        self._pool.cleanup()
+        if emu in self._emulators:
+            self._emulators.remove(emu)
+        self._terminate(emu)
+        self._reap(emu)
