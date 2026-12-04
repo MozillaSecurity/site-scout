@@ -129,16 +129,17 @@ def test_emulator_pool_launch_and_prep_emulator(mocker, tmp_path):
     emu_cls = mocker.patch("site_scout.fenix_wrapper.AndroidEmulator", autospec=True)
     session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
     pool = EmulatorPool(1)
+    emu_cls.search_free_ports.return_value = 1234
     # handle a launch failure
     emu_cls.side_effect = RuntimeError("testing-failed-launch")
     with raises(RuntimeError, match="testing-failed-launch"):
-        pool._launch_emulator(1234)
+        pool._launch_emulator()
     assert emu_cls.create_avd.call_count == 1
     assert emu_cls.remove_avd.call_count == 1
     # handle process shutdown
     session_cls.connect.side_effect = ADBSessionError("boot failed")
     emu_cls.reset_mock(side_effect=True)
-    emu = pool._launch_emulator(1234)
+    emu = pool._launch_emulator()
     assert emu_cls.create_avd.call_count == 1
     assert emu_cls.remove_avd.call_count == 0
     assert not pool._prepare_emulator(emu, tmp_path / "fake.apk")
@@ -164,10 +165,6 @@ def test_emulator_pool_basic(mocker, tmp_path):
     pool = EmulatorPool(1)
     assert pool._size_limit == 1
     assert not pool._in_use
-    mocker.patch(
-        "site_scout.fenix_wrapper.AndroidEmulator.search_free_ports",
-        return_value=1234,
-    )
     # launch failure
     mocker.patch.object(
         EmulatorPool, "_launch_emulator", side_effect=AndroidEmulatorError()
@@ -263,36 +260,36 @@ def test_emulator_pool_trim_emulators(mocker):
     session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
     pool = EmulatorPool(1)
     # empty pool
-    pool._trim_emulators()
+    assert pool._trim_emulators()
     # emulator running
     emu = mocker.Mock(spec_set=AndroidEmulator)
     emu.poll.return_value = None
     pool._emulators["test-1234"] = emu
-    pool._trim_emulators()
+    assert pool._trim_emulators()
     assert pool._emulators
     # emulator not running (still in use by owner)
     emu = mocker.Mock(spec_set=AndroidEmulator)
     emu.poll.return_value = 0
     pool._emulators["test-1234"] = emu
     pool._in_use.add("test-1234")
-    pool._trim_emulators()
+    assert not pool._trim_emulators()
     assert not pool._emulators
     assert emu.cleanup.call_count == 1
     # only release() should remove from in-use
     assert pool._in_use == {"test-1234"}
     assert not pool.is_running("test-1234")
     assert session_cls.call_count == 0
+    # stale in use serial is still reported on subsequent calls
+    assert not pool._trim_emulators()
+    assert pool._in_use == {"test-1234"}
     pool.release("test-1234")
     assert not pool._in_use
+    assert pool._trim_emulators()
 
 
 def test_emulator_pool_launch_skipped_serial_in_use(mocker, tmp_path):
     """test EmulatorPool.manage_emulators() skips launch if serial is in use"""
     mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
-    mocker.patch(
-        "site_scout.fenix_wrapper.AndroidEmulator.search_free_ports",
-        return_value=5556,
-    )
     launch = mocker.patch.object(EmulatorPool, "_launch_emulator")
     prepare = mocker.patch.object(EmulatorPool, "_prepare_emulator", return_value=True)
     pool = EmulatorPool(2)
@@ -315,8 +312,45 @@ def test_emulator_pool_launch_skipped_serial_in_use(mocker, tmp_path):
     launch.return_value = new_emu
     pool.manage_emulators(tmp_path / "target.apk")
     assert launch.call_count == 1
-    assert launch.call_args.args == (5556,)
     assert pool.is_running("emulator-5556")
+
+
+def test_emulator_pool_stale_serial_with_idle_emulator(mocker, tmp_path):
+    """test EmulatorPool with a stale serial and an idle emulator"""
+    mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    launch = mocker.patch.object(EmulatorPool, "_launch_emulator")
+    pool = EmulatorPool(3)
+    emu = mocker.Mock(spec_set=AndroidEmulator)
+    emu.poll.return_value = None
+    pool._emulators["emulator-5554"] = emu
+    # stale serial (removed from the pool)
+    pool._in_use.add("emulator-5556")
+    # launch is skipped even though the pool has spare capacity
+    pool.manage_emulators(tmp_path / "target.apk")
+    assert launch.call_count == 0
+    # idle emulator can still be selected
+    assert pool.select() == "emulator-5554"
+    assert pool._in_use == {"emulator-5554", "emulator-5556"}
+
+
+def test_emulator_pool_in_use_emulator_fails_check(mocker, tmp_path):
+    """test EmulatorPool.manage_emulators() when an in use emulator fails the check"""
+    session_cls = mocker.patch("site_scout.fenix_wrapper.ADBSession", autospec=True)
+    session_cls.connect.side_effect = ADBSessionError("boot failed")
+    launch = mocker.patch.object(EmulatorPool, "_launch_emulator")
+    pool = EmulatorPool(2)
+    emu = mocker.Mock(spec_set=AndroidEmulator)
+    # poll() reports running for the check and exited once it has been shutdown
+    emu.poll.side_effect = lambda: 1 if emu.cleanup.call_count else None
+    pool._emulators["emulator-5554"] = emu
+    pool._in_use.add("emulator-5554")
+    pool.manage_emulators(tmp_path / "target.apk")
+    assert emu.cleanup.call_count >= 1
+    assert not pool._emulators
+    # serial remains in use until released and no launch is attempted
+    assert pool._in_use == {"emulator-5554"}
+    assert launch.call_count == 0
+    pool.release("emulator-5554")
 
 
 def test_emulator_pool_shutdown_emulator(mocker):

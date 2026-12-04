@@ -215,7 +215,7 @@ class EmulatorPool:
     # consecutive launch failure limit
     LAUNCH_FAILURE_LIMIT = 3
 
-    __slot__ = (
+    __slots__ = (
         "_display_mode",
         "_emulators",
         "_in_use",
@@ -267,9 +267,12 @@ class EmulatorPool:
         # check emulators are in a good state
         self._check_emulators()
         # remove emulators that are not running from the pool
-        self._trim_emulators()
+        if not self._trim_emulators():
+            LOG.debug("skipping launch, in use emulator(s) require release")
+            return
         # launch emulator if needed
-        available = len(set(self._emulators) - self._in_use)
+        available = len(self._emulators) - len(self._in_use)
+        assert available >= 0
         LOG.debug(
             "emulators: running %d, available %d, limit %d",
             len(self._emulators),
@@ -278,11 +281,7 @@ class EmulatorPool:
         )
         if available == 0 and len(self._emulators) < self._size_limit:
             try:
-                port = AndroidEmulator.search_free_ports()
-                if f"emulator-{port}" in self._in_use:
-                    LOG.debug("skipping launch, 'emulator-%d' requires cleanup", port)
-                    return
-                emu = self._launch_emulator(port)
+                emu = self._launch_emulator()
             except AndroidEmulatorError as exc:
                 LOG.warning("Failed to launch emulator: %s", exc)
                 self._launch_failures += 1
@@ -363,7 +362,8 @@ class EmulatorPool:
                 LOG.warning("Cannot connect to emulator '%s': %s", serial, exc)
                 self._shutdown_emulator(emu)
 
-    def _launch_emulator(self, port: int) -> AndroidEmulator:
+    def _launch_emulator(self) -> AndroidEmulator:
+        port = AndroidEmulator.search_free_ports()
         LOG.debug("launching 'emulator-%d'...", port)
         avd_name = f"x86.{port:d}"
         AndroidEmulator.create_avd(avd_name)
@@ -428,7 +428,13 @@ class EmulatorPool:
         finally:
             emu.cleanup()
 
-    def _trim_emulators(self) -> None:
+    def _trim_emulators(self) -> bool:
+        """Remove emulators that are not running from the pool.
+
+        Returns:
+            True if every in use serial is still in the pool, False if an in use
+            serial has no matching pool entry and must be released first.
+        """
         # scan pool for emulators that are not running
         not_running: list[str] = []
         for serial, emu in self._emulators.items():
@@ -443,6 +449,8 @@ class EmulatorPool:
             if serial in self._in_use:
                 LOG.warning("Emulator '%s' not running and in use!", serial)
             self._shutdown_emulator(emu)
+        # in use serials with no pool entry must be released by their owner first
+        return self._in_use.issubset(self._emulators)
 
 
 class FenixEnvironmentManager(EnvironmentManager):
