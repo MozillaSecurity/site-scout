@@ -138,7 +138,7 @@ pref:
     variants:
       default:
       - true
-  # 0=Allowed, 1=Blocked, 2=Prompt
+  # 0=Allowed, 1=Blocked, 5=All Blocked
   media.autoplay.default:
     variants:
       default:
