@@ -111,18 +111,6 @@ pref:
     variants:
       default:
       - false
-  datareporting.policy.dataSubmissionPolicyAcceptedVersion:
-    variants:
-      default:
-      - 2
-  datareporting.policy.dataSubmissionPolicyBypassNotification:
-    variants:
-      default:
-      - true
-  datareporting.policy.firstRunURL:
-    variants:
-      default:
-      - ''
   # sites with lots of ads or third party content can spawn a lot of processes
   # randomly force disable fission 80% of runs to prevent OOMs
   fission.autostart:
@@ -193,6 +181,10 @@ pref:
     variants:
       default:
       - 2
+  termsofuse.bypassNotification:
+    variants:
+      default:
+      - true
   # hangs are detected by ffpuppet
   toolkit.content-background-hang-monitor.disabled:
     variants:
