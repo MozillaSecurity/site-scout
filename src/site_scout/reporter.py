@@ -34,20 +34,21 @@ class FuzzManagerReporter:
         if fm_config and not fm_config.is_file():
             raise FileNotFoundError(f"Missing: {fm_config}")
 
-        # create ProgramConfiguration that can be reported to a FM server
-        if Path(f"{binary}.fuzzmanagerconf").is_file():
-            # attempt to use "<binary>.fuzzmanagerconf"
-            self._conf = ProgramConfiguration.fromBinary(binary)
-        else:
-            LOG.debug(
-                "missing '%s.fuzzmanagerconf', creating ProgramConfiguration", binary
-            )
+        binary_config = binary.with_name(f"{binary.name}.fuzzmanagerconf")
+        config = None
+        if binary_config.is_file():
+            config = ProgramConfiguration.fromBinary(str(binary))
+
+        if config is None:
+            LOG.debug("missing '%s', creating ProgramConfiguration", binary_config)
             cpu = machine().lower()
-            self._conf = ProgramConfiguration(
+            config = ProgramConfiguration(
                 binary.name,
                 "x86_64" if cpu == "amd64" else cpu,
                 system(),
             )
+
+        self._conf = config
 
     @staticmethod
     def _read_ffpuppet_log(log_path: Path, log_id: str) -> list[str] | None:
@@ -124,7 +125,10 @@ class FuzzManagerReporter:
 
             # submit results to the FuzzManager server
             new_entry = collector.submit(
-                crash_info, testCase=zip_name, testCaseQuality=5, metaData=metadata
+                crash_info,
+                testCase=str(zip_name),
+                testCaseQuality=5,
+                metaData=metadata,
             )
 
         return (int(new_entry["id"]), str(crash_info.createShortSignature()))
