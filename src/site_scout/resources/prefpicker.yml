@@ -77,6 +77,14 @@ pref:
     variants:
       default:
       - false
+  browser.sessionstore.resume_from_crash:
+    variants:
+      default:
+      - false
+  browser.shell.checkDefaultBrowser:
+    variants:
+      default:
+      - false
   browser.startup.homepage_override.mstone:
     variants:
       default:
@@ -170,6 +178,10 @@ pref:
       default:
       - false
   permissions.default.camera:
+    variants:
+      default:
+      - 2
+  permissions.default.desktop-notification:
     variants:
       default:
       - 2
