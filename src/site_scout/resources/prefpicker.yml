@@ -34,10 +34,6 @@ pref:
     variants:
       default:
       - false
-  browser.EULA.override:
-    variants:
-      default:
-      - true
   browser.aboutwelcome.enabled:
     variants:
       default:
@@ -73,10 +69,6 @@ pref:
     variants:
       default:
       - false
-  browser.safebrowsing.enabled:
-    variants:
-      default:
-      - false
   browser.safebrowsing.malware.enabled:
     variants:
       default:
@@ -103,14 +95,6 @@ pref:
     variants:
       default:
       - false
-  cookiebanners.service.mode:
-    variants:
-      default:
-      - 2
-  cookiebanners.service.mode.privateBrowsing:
-    variants:
-      default:
-      - 2
   datareporting.healthreport.uploadEnabled:
     variants:
       default:
@@ -151,10 +135,6 @@ pref:
     variants:
       default:
       - 0
-  media.autoplay.enabled.user-gestures-needed:
-    variants:
-      default:
-      - false
   media.eme.enabled:
     variants:
       default:
